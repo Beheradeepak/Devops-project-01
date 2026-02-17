@@ -1,0 +1,122 @@
+################################################################################
+# docker-compose.yml — Local full-stack dev environment
+# Usage:  docker compose up --build
+################################################################################
+
+version: "3.9"
+
+# ── Named volumes ─────────────────────────────────────────────────────────────
+volumes:
+  redis-data:
+
+# ── Shared network ────────────────────────────────────────────────────────────
+networks:
+  app-net:
+    driver: bridge
+
+# ── Services ──────────────────────────────────────────────────────────────────
+services:
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Redis – message broker + result backend
+  # ──────────────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7.2-alpine
+    container_name: notify-redis
+    restart: unless-stopped
+    command: redis-server --save 60 1 --loglevel warning
+    volumes:
+      - redis-data:/data
+    ports:
+      - "${REDIS_HOST_PORT:-6379}:6379"
+    networks:
+      - app-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # API  – FastAPI (uvicorn)
+  # ──────────────────────────────────────────────────────────────────────────
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    image: ${IMAGE_REGISTRY:-local}/notification-api:${IMAGE_TAG:-latest}
+    container_name: notify-api
+    restart: unless-stopped
+    command: ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+    env_file:
+      - .env
+    environment:
+      REDIS_URL: "redis://redis:6379/0"
+      PORT: "${PORT:-8000}"
+    ports:
+      - "${API_HOST_PORT:-8000}:${PORT:-8000}"
+    networks:
+      - app-net
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://localhost:${PORT:-8000}/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Worker – Celery
+  # ──────────────────────────────────────────────────────────────────────────
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    image: ${IMAGE_REGISTRY:-local}/notification-api:${IMAGE_TAG:-latest}
+    container_name: notify-worker
+    restart: unless-stopped
+    command: ["celery", "-A", "worker", "worker",
+              "--loglevel=${CELERY_LOG_LEVEL:-info}",
+              "--concurrency=${CELERY_CONCURRENCY:-4}"]
+    env_file:
+      - .env
+    environment:
+      REDIS_URL: "redis://redis:6379/0"
+    networks:
+      - app-net
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "celery", "-A", "worker", "inspect", "ping", "-t", "5"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Frontend – Nginx serving index.html
+  # ──────────────────────────────────────────────────────────────────────────
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    image: ${IMAGE_REGISTRY:-local}/notification-frontend:${IMAGE_TAG:-latest}
+    container_name: notify-frontend
+    restart: unless-stopped
+    ports:
+      - "${FRONTEND_HOST_PORT:-3000}:80"
+    networks:
+      - app-net
+    depends_on:
+      - api
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost/ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 3

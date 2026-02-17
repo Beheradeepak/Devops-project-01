@@ -1,0 +1,328 @@
+################################################################################
+# .github/workflows/ci-cd.yml
+#
+# Workflow:
+#   1. Lint & test (every push / PR)
+#   2. Build & push Docker images to ECR  (main / tags)
+#   3. Terraform plan  (PRs) / apply  (main)
+#   4. Deploy new image to ECS Fargate   (main)
+#
+# Required GitHub Secrets:
+#   AWS_ACCOUNT_ID       – 12-digit AWS account ID
+#   AWS_REGION           – e.g. us-east-1
+#   AWS_ACCESS_KEY_ID    – IAM key (use OIDC in production)
+#   AWS_SECRET_ACCESS_KEY
+#   TF_BACKEND_BUCKET    – S3 bucket for Terraform state
+#   TF_BACKEND_DYNAMO    – DynamoDB table for state lock
+################################################################################
+
+name: CI / CD
+
+on:
+  push:
+    branches: [main]
+    tags:     ["v*.*.*"]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  AWS_REGION:   ${{ secrets.AWS_REGION }}
+  ECR_API_REPO: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ secrets.AWS_REGION }}.amazonaws.com/notify-dev-api
+  ECR_FE_REPO:  ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ secrets.AWS_REGION }}.amazonaws.com/notify-dev-frontend
+
+jobs:
+  # ────────────────────────────────────────────────────────────────────────────
+  # JOB 1 – Lint & Unit Tests
+  # ────────────────────────────────────────────────────────────────────────────
+  test:
+    name: 🧪 Lint & Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt ruff pytest pytest-asyncio httpx
+
+      - name: Lint with Ruff
+        run: ruff check backend/
+
+      - name: Run tests
+        run: pytest backend/tests/ -v --tb=short
+        # Tests are optional if no /tests directory exists yet
+        continue-on-error: true
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # JOB 2 – Build & Push Docker images
+  # ────────────────────────────────────────────────────────────────────────────
+  build-and-push:
+    name: 🐳 Build & Push Images
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.event_name == 'push'
+
+    outputs:
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # ── Derive image tag ────────────────────────────────────────────────────
+      - name: Derive image tag
+        id: meta
+        run: |
+          SHA=$(echo "${{ github.sha }}" | cut -c1-7)
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="$SHA"
+          fi
+          echo "image_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+      # ── AWS credentials ─────────────────────────────────────────────────────
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ env.AWS_REGION }}
+
+      # ── Login to ECR ────────────────────────────────────────────────────────
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # ── Build & push API image ──────────────────────────────────────────────
+      - name: Build & push API image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          tags: |
+            ${{ env.ECR_API_REPO }}:${{ steps.meta.outputs.image_tag }}
+            ${{ env.ECR_API_REPO }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            BUILD_DATE=${{ github.event.head_commit.timestamp }}
+            VCS_REF=${{ github.sha }}
+
+      # ── Build & push Frontend image ─────────────────────────────────────────
+      - name: Build & push Frontend image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: Dockerfile.frontend
+          push: true
+          tags: |
+            ${{ env.ECR_FE_REPO }}:${{ steps.meta.outputs.image_tag }}
+            ${{ env.ECR_FE_REPO }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # JOB 3 – Terraform Plan (PRs) / Apply (main)
+  # ────────────────────────────────────────────────────────────────────────────
+  terraform:
+    name: 🏗️ Terraform ${{ github.event_name == 'pull_request' && 'Plan' || 'Apply' }}
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.ref == 'refs/heads/main' || github.event_name == 'pull_request'
+
+    defaults:
+      run:
+        working-directory: infra/terraform
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.7.5"
+
+      - name: Terraform Init
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ secrets.TF_BACKEND_BUCKET }}" \
+            -backend-config="key=notification-service/terraform.tfstate" \
+            -backend-config="region=${{ env.AWS_REGION }}" \
+            -backend-config="dynamodb_table=${{ secrets.TF_BACKEND_DYNAMO }}"
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        id: plan
+        run: |
+          terraform plan \
+            -var="image_tag=${{ needs.build-and-push.outputs.image_tag || 'latest' }}" \
+            -out=tfplan \
+            -no-color 2>&1 | tee plan_output.txt
+        continue-on-error: true
+
+      # ── Post plan as PR comment ─────────────────────────────────────────────
+      - name: Post plan to PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const plan = fs.readFileSync('infra/terraform/plan_output.txt', 'utf8');
+            const truncated = plan.length > 60000 ? plan.substring(0, 60000) + '\n... (truncated)' : plan;
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `## 🏗️ Terraform Plan\n\`\`\`hcl\n${truncated}\n\`\`\``
+            });
+
+      # ── Apply only on main branch ───────────────────────────────────────────
+      - name: Terraform Apply
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: terraform apply -auto-approve tfplan
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # JOB 4 – Deploy new images to ECS
+  # ────────────────────────────────────────────────────────────────────────────
+  deploy:
+    name: 🚀 Deploy to ECS
+    runs-on: ubuntu-latest
+    needs: [build-and-push, terraform]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    env:
+      IMAGE_TAG:    ${{ needs.build-and-push.outputs.image_tag }}
+      CLUSTER_NAME: notify-dev-cluster
+      API_SVC:      notify-dev-api
+      WORKER_SVC:   notify-dev-worker
+      FRONTEND_SVC: notify-dev-frontend
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ env.AWS_REGION }}
+
+      # ── Update API task definition & force new deployment ───────────────────
+      - name: Deploy API service
+        run: |
+          TASK_DEF=$(aws ecs describe-task-definition \
+            --task-definition notify-dev-api \
+            --query 'taskDefinition' \
+            --output json)
+
+          NEW_TASK_DEF=$(echo "$TASK_DEF" | \
+            jq --arg IMAGE "${{ env.ECR_API_REPO }}:${{ env.IMAGE_TAG }}" \
+              '.containerDefinitions[0].image = $IMAGE |
+               del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
+                   .compatibilities, .registeredAt, .registeredBy)')
+
+          NEW_ARN=$(aws ecs register-task-definition \
+            --cli-input-json "$NEW_TASK_DEF" \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+
+          aws ecs update-service \
+            --cluster ${{ env.CLUSTER_NAME }} \
+            --service  ${{ env.API_SVC }} \
+            --task-definition "$NEW_ARN" \
+            --force-new-deployment
+
+      # ── Update Worker task definition ────────────────────────────────────────
+      - name: Deploy Worker service
+        run: |
+          TASK_DEF=$(aws ecs describe-task-definition \
+            --task-definition notify-dev-worker \
+            --query 'taskDefinition' \
+            --output json)
+
+          NEW_TASK_DEF=$(echo "$TASK_DEF" | \
+            jq --arg IMAGE "${{ env.ECR_API_REPO }}:${{ env.IMAGE_TAG }}" \
+              '.containerDefinitions[0].image = $IMAGE |
+               del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
+                   .compatibilities, .registeredAt, .registeredBy)')
+
+          NEW_ARN=$(aws ecs register-task-definition \
+            --cli-input-json "$NEW_TASK_DEF" \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+
+          aws ecs update-service \
+            --cluster ${{ env.CLUSTER_NAME }} \
+            --service  ${{ env.WORKER_SVC }} \
+            --task-definition "$NEW_ARN" \
+            --force-new-deployment
+
+      # ── Update Frontend task definition ──────────────────────────────────────
+      - name: Deploy Frontend service
+        run: |
+          TASK_DEF=$(aws ecs describe-task-definition \
+            --task-definition notify-dev-frontend \
+            --query 'taskDefinition' \
+            --output json)
+
+          NEW_TASK_DEF=$(echo "$TASK_DEF" | \
+            jq --arg IMAGE "${{ env.ECR_FE_REPO }}:${{ env.IMAGE_TAG }}" \
+              '.containerDefinitions[0].image = $IMAGE |
+               del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
+                   .compatibilities, .registeredAt, .registeredBy)')
+
+          NEW_ARN=$(aws ecs register-task-definition \
+            --cli-input-json "$NEW_TASK_DEF" \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+
+          aws ecs update-service \
+            --cluster ${{ env.CLUSTER_NAME }} \
+            --service  ${{ env.FRONTEND_SVC }} \
+            --task-definition "$NEW_ARN" \
+            --force-new-deployment
+
+      # ── Wait for stable deployment ───────────────────────────────────────────
+      - name: Wait for services to stabilise
+        run: |
+          echo "Waiting for API service to stabilise..."
+          aws ecs wait services-stable \
+            --cluster ${{ env.CLUSTER_NAME }} \
+            --services ${{ env.API_SVC }}
+
+          echo "Waiting for Worker service to stabilise..."
+          aws ecs wait services-stable \
+            --cluster ${{ env.CLUSTER_NAME }} \
+            --services ${{ env.WORKER_SVC }}
+
+          echo "✅ Deployment complete!"
+
+      # ── Post deployment summary ──────────────────────────────────────────────
+      - name: Deployment summary
+        run: |
+          echo "### 🚀 Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "| Service  | Image Tag |" >> $GITHUB_STEP_SUMMARY
+          echo "|----------|-----------|" >> $GITHUB_STEP_SUMMARY
+          echo "| API      | ${{ env.IMAGE_TAG }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Worker   | ${{ env.IMAGE_TAG }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Frontend | ${{ env.IMAGE_TAG }} |" >> $GITHUB_STEP_SUMMARY

@@ -1,0 +1,26 @@
+# ──────────────────────────────────────────────────────────────────────────────
+# terraform.tfvars.example  –  copy to terraform.tfvars and customise
+# DO NOT commit terraform.tfvars to version control.
+# ──────────────────────────────────────────────────────────────────────────────
+
+aws_region   = "us-east-1"
+project_name = "notify"
+environment  = "dev"          # dev | staging | prod
+
+vpc_cidr         = "10.0.0.0/16"
+redis_node_type  = "cache.t3.micro"
+
+# ECS sizing
+api_cpu           = 512
+api_memory        = 1024
+api_desired_count = 2
+
+worker_cpu           = 512
+worker_memory        = 1024
+worker_desired_count = 2
+
+# Set by CI/CD pipeline (git SHA or semver tag)
+image_tag = "latest"
+
+# Restrict in production to your frontend domain
+allowed_origins = "*"
